@@ -1045,30 +1045,47 @@ GC_parse_mem_size_arg(const char *str)
 #define GC_LOG_STD_NAME "gc.log"
 
 #if defined(ENABLE_TLS_ACCESS_BY_PTHREAD_KEY)
+#  if CPP_WORDSZ == 32
+#    define GC_PTHREAD_KEY_CHECK_MAGIC ((size_t)0xbeefdead)
+#  else
+#    define GC_PTHREAD_KEY_CHECK_MAGIC ((size_t)0xbeefdeaddeadbeefULL)
+#  endif
+
+static size_t *
+scan_for_pthread_key_magic(char *lo, char *hi)
+{
+  size_t *ptr = (size_t *)lo;
+
+  while (ptr < (size_t *)hi) {
+    if (*ptr == GC_PTHREAD_KEY_CHECK_MAGIC)
+      return ptr;
+    ptr++;
+  }
+  return NULL;
+}
+
 static size_t *
 check_pthread_key(pthread_key_t key, char *tls_base)
 {
-#  if CPP_WORDSZ == 32
-  pthread_setspecific(key, (void *)(0xbeefdead));
-#  else
-  pthread_setspecific(key, (void *)(0xbeefdeaddeadbeefULL));
-#  endif
-  size_t *ptr = (size_t *)(tls_base);
-  size_t *tcb_may_end = (size_t *)(tls_base + getpagesize());
+  size_t *ptr;
 
-  while (ptr < tcb_may_end) {
-#  if CPP_WORDSZ == 32
-    if (*ptr == 0xbeefdead) {
-#  else
-    if (*ptr == 0xbeefdeaddeadbeefULL) {
-#  endif
-      pthread_setspecific(key, NULL);
-      return ptr;
-    }
-    ptr++;
-  }
+  pthread_setspecific(key, (void *)GC_PTHREAD_KEY_CHECK_MAGIC);
+
+  /* TLS_TCB_AT_TP libcs (e.g. glibc x86/x86_64): struct pthread starts at
+   * the thread pointer, so the specific_1stblock slot sits at a positive
+   * offset. */
+  ptr = scan_for_pthread_key_magic(tls_base, tls_base + getpagesize());
+
+  /* TLS_DTV_AT_TP libcs (glibc arm/aarch64/riscv...): struct pthread is
+   * placed immediately BELOW the thread pointer, so the slot is at a small
+   * negative offset and the forward scan can never find it.  The offset is
+   * still identical for every thread (fixed struct layout), which is all
+   * this mechanism needs. */
+  if (ptr == NULL)
+    ptr = scan_for_pthread_key_magic(tls_base - getpagesize(), tls_base);
+
   pthread_setspecific(key, NULL);
-  return NULL;
+  return ptr;
 }
 #endif
 
@@ -1125,6 +1142,11 @@ GC_init(void)
       size_t *ptr = check_pthread_key(GC_arrays_pthread_key, tls_base);
 
       if (!ptr) {
+        /* Reached when the key landed outside specific_1stblock (index >=
+         * PTHREAD_KEY_2NDLEVEL_SIZE): those slots live in per-thread
+         * malloc'd blocks at non-constant addresses, which a single fixed
+         * offset can never address.  Happens only if the embedding process
+         * created ~32+ pthread keys before the first GC_init. */
         ABORT("failed to check pthread_key");
       }
       GC_tls_gc_array_offset = (size_t)ptr - (size_t)tls_base;
